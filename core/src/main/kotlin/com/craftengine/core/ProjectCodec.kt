@@ -14,6 +14,16 @@ object ProjectCodec {
         append("cells=")
         append(project.grid.cells.joinToString(";") { "${it.colorIndex},${if(it.completed)1 else 0},${if(it.hidden)1 else 0}" })
     }
+    data class Summary(val id: String, val name: String, val mode: CraftMode, val width: Int, val height: Int, val updatedAt: Long)
+
+    fun summary(header: List<String>): Summary {
+        require(header.firstOrNull() == MAGIC)
+        val fields = header.drop(1).associate { it.substringBefore('=') to it.substringAfter('=', "") }
+        val (w, h) = fields.getValue("size").split(',').map(String::toInt)
+        return Summary(unescape(fields.getValue("id")), unescape(fields.getValue("name")),
+            CraftMode.valueOf(fields.getValue("mode")), w, h, fields.getValue("updatedAt").toLong())
+    }
+
     fun decode(text: String): CraftProject {
         val lines=text.lineSequence().toList(); require(lines.firstOrNull()==MAGIC) { "Unsupported Craft project" }
         val m=lines.drop(1).associate { it.substringBefore('=') to it.substringAfter('=',"") }

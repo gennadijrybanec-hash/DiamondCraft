@@ -37,7 +37,8 @@ data class DiamondMaterialEstimate(
     val pictureHeightCm: Double,
     val canvasWidthCm: Double,
     val canvasHeightCm: Double,
-    val colors: List<DiamondColorRequirement>
+    val colors: List<DiamondColorRequirement>,
+    val drillsPerBag: Int = 200
 ) {
     val totalBags: Int get() = colors.sumOf { it.bags }
 }
@@ -48,12 +49,11 @@ object DiamondMaterialEngine {
         options: DiamondMaterialOptions = DiamondMaterialOptions()
     ): DiamondMaterialEstimate {
         val stats = DiamondEngine.stats(grid)
-        val multiplier = 1.0 + options.reservePercent / 100.0
 
-        val requirements = grid.palette.mapNotNull { color ->
+        val requirements = grid.palette.distinctBy { it.id }.mapNotNull { color ->
             val exact = stats.byColor[color.id] ?: 0
             if (exact <= 0) return@mapNotNull null
-            val required = ceil(exact * multiplier).toInt()
+            val required = ((exact.toLong() * (100 + options.reservePercent) + 99) / 100).toInt()
             DiamondColorRequirement(
                 color = color,
                 exactCount = exact,
@@ -74,7 +74,8 @@ object DiamondMaterialEngine {
             pictureHeightCm = pictureHeightCm,
             canvasWidthCm = pictureWidthCm + options.canvasMarginCm * 2,
             canvasHeightCm = pictureHeightCm + options.canvasMarginCm * 2,
-            colors = requirements
+            colors = requirements,
+            drillsPerBag = options.drillsPerBag
         )
     }
 }

@@ -1,9 +1,10 @@
 package com.craftengine.diamondcraft
 
-/** One entitlement decision shared by every UI and export entry point. */
+/** Single entitlement decision used by the screen and all file callbacks. */
 internal object ProAccess {
-    fun allowed(playPurchaseConfirmed: Boolean): Boolean = playPurchaseConfirmed
+    fun allowed(playPurchaseConfirmed: Boolean, trialRemainingMs: Long): Boolean =
+        playPurchaseConfirmed || trialRemainingMs > 0
 
-    fun maxWidth(isPro: Boolean): Int = if (isPro) 200 else 100
-    fun maxColors(isPro: Boolean): Int = if (isPro) 120 else 60
+    const val MAX_WIDTH = 200
+    const val MAX_COLORS = 120
 }

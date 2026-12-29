@@ -25,7 +25,10 @@ class PlayBillingController(context: Context) : PurchasesUpdatedListener {
         const val PRO_PRODUCT_ID = "diamondcraft_pro_lifetime"
     }
 
-    var isPro by mutableStateOf(false)
+    // Remember only an entitlement previously returned by Google Play on this installation.
+    // The file is excluded from Android backup; successful Play refreshes revoke refunded purchases.
+    private val entitlementFile = java.io.File(context.noBackupFilesDir, "diamondcraft_play_entitlement")
+    var isPro by mutableStateOf(runCatching { entitlementFile.readText() == "verified" }.getOrDefault(false))
         private set
 
     // User-visible, non-sensitive entitlement trace; never expose tokens or order IDs.
@@ -41,6 +44,8 @@ class PlayBillingController(context: Context) : PurchasesUpdatedListener {
     private var productDetails: ProductDetails? = null
     private var purchaseActivity: Activity? = null
     private var purchaseRequested = false
+    private var connecting = false
+    private var closed = false
 
     private val billingClient = BillingClient.newBuilder(context.applicationContext)
         .setListener(this)
@@ -57,6 +62,7 @@ class PlayBillingController(context: Context) : PurchasesUpdatedListener {
     }
 
     private fun connect() {
+        if (closed || connecting) return
         if (billingClient.isReady) {
             isReady = true
             queryProduct()
@@ -64,8 +70,11 @@ class PlayBillingController(context: Context) : PurchasesUpdatedListener {
             return
         }
         status = "Подключение к Google Play…"
+        connecting = true
         billingClient.startConnection(object : BillingClientStateListener {
             override fun onBillingSetupFinished(result: BillingResult) {
+                connecting = false
+                if (closed) return
                 if (result.responseCode == BillingClient.BillingResponseCode.OK) {
                     isReady = true
                     status = "Google Play подключён. Получаем товар…"
@@ -78,6 +87,7 @@ class PlayBillingController(context: Context) : PurchasesUpdatedListener {
             }
 
             override fun onBillingServiceDisconnected() {
+                connecting = false
                 isReady = false
                 status = "Связь с Google Play временно потеряна. Нажмите «Получить Pro» ещё раз."
             }
@@ -85,6 +95,7 @@ class PlayBillingController(context: Context) : PurchasesUpdatedListener {
     }
 
     private fun queryProduct() {
+        if (closed) return
         if (!billingClient.isReady) {
             connect()
             return
@@ -176,6 +187,7 @@ class PlayBillingController(context: Context) : PurchasesUpdatedListener {
     }
 
     fun refresh() {
+        if (closed) return
         if (!billingClient.isReady) {
             connect()
             return
@@ -198,7 +210,12 @@ class PlayBillingController(context: Context) : PurchasesUpdatedListener {
 
     override fun onPurchasesUpdated(result: BillingResult, purchases: MutableList<Purchase>?) {
         when (result.responseCode) {
-            BillingClient.BillingResponseCode.OK -> processPurchases(purchases.orEmpty())
+            BillingClient.BillingResponseCode.OK -> {
+                val updated = purchases.orEmpty()
+                if (updated.any { PRO_PRODUCT_ID in it.products && it.purchaseState == Purchase.PurchaseState.PURCHASED })
+                    processPurchases(updated)
+                else refresh()
+            }
             BillingClient.BillingResponseCode.USER_CANCELED -> status = "Покупка отменена"
             BillingClient.BillingResponseCode.ITEM_ALREADY_OWNED -> refresh()
             else -> status = billingError("Ошибка Google Play Billing", result)
@@ -211,7 +228,11 @@ class PlayBillingController(context: Context) : PurchasesUpdatedListener {
                 purchase.purchaseState == Purchase.PurchaseState.PURCHASED
         }
 
+        if (closed) return
         isPro = proPurchase != null
+        runCatching {
+            if (isPro) entitlementFile.writeText("verified") else entitlementFile.delete()
+        }
         purchaseDiagnostic = if (proPurchase != null) {
             "Google Play вернул PURCHASED для $PRO_PRODUCT_ID; покупка подтверждена на устройстве"
         } else {
@@ -237,6 +258,12 @@ class PlayBillingController(context: Context) : PurchasesUpdatedListener {
                 }
             }
         }
+    }
+
+    fun close() {
+        closed = true
+        clearPendingPurchase()
+        billingClient.endConnection()
     }
 
     private fun clearPendingPurchase() {

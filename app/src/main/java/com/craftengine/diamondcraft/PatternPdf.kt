@@ -71,7 +71,7 @@ internal fun writePatternPdf(output: OutputStream, project: CraftProject, estima
             text.textSize = 17f
             canvas.drawText("DiamondCraft - color key / materials", 35f, 40f, text)
             text.textSize = 10f
-            canvas.drawText("${grid.width} x ${grid.height}  |  ${estimate.totalRequiredDrills} drills incl. ${estimate.reservePercent}% reserve  |  ~${estimate.totalBags} bags", 35f, 60f, text)
+            canvas.drawText("${grid.width} x ${grid.height}  |  ${estimate.totalRequiredDrills} drills incl. ${estimate.reservePercent}% reserve  |  ~${estimate.totalBags} bags (${estimate.drillsPerBag} pcs)", 35f, 60f, text)
             canvas.drawText("No.  Color ID                       In pattern           Buy with reserve", 35f, 88f, text)
             for (i in part * perPage until min((part + 1) * perPage, grid.palette.size)) {
                 val y = 109f + (i % perPage) * 14.3f

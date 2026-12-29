@@ -6,6 +6,7 @@ on:
     branches:
       - main
       - fix/diamondcraft-play-compliance-v206-20261103
+      - feature/diamondcraft-v207-trial-dmc
 
 jobs:
   build:
@@ -70,12 +71,12 @@ jobs:
         shell: bash
         run: |
           mkdir -p release-files
-          cp app/build/outputs/apk/release/*.apk release-files/DiamondCraft-v206-release.apk
-          cp app/build/outputs/bundle/release/*.aab release-files/DiamondCraft-v206-google-play.aab
-          cp app/build/outputs/mapping/release/mapping.txt release-files/DiamondCraft-v206-mapping.txt
+          cp app/build/outputs/apk/release/*.apk release-files/DiamondCraft-v207-release.apk
+          cp app/build/outputs/bundle/release/*.aab release-files/DiamondCraft-v207-google-play.aab
+          cp app/build/outputs/mapping/release/mapping.txt release-files/DiamondCraft-v207-mapping.txt
 
       - name: Upload signed APK, AAB and R8 mapping
         uses: actions/upload-artifact@v4
         with:
-          name: DiamondCraft-v206-GooglePlay-AAB-and-APK
+          name: DiamondCraft-v207-GooglePlay-AAB-and-APK
           path: release-files/*

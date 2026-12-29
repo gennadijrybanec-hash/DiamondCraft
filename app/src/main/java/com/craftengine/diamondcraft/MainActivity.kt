@@ -57,6 +57,9 @@ import kotlin.math.max
 import kotlin.math.floor
 import kotlin.math.ceil
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -121,7 +124,7 @@ private fun DiamondCraftTheme(content: @Composable () -> Unit) {
     MaterialTheme(colorScheme = scheme, typography = typography, content = content)
 }
 
-private data class SavedProjectInfo(val file: File, val project: CraftProject)
+private data class SavedProjectInfo(val file: File, val summary: ProjectCodec.Summary)
 
 private enum class AppLang { SYSTEM, RU, UK, EN }
 
@@ -178,14 +181,19 @@ private fun drillShapeName(context: Context, p: DrillShape): String = when (p) {
     DrillShape.ROUND -> tr(context, "Круглые", "Круглі", "Round")
 }
 
-private fun openShopSearch(context: Context, query: String) {
-    val url = "https://www.google.com/search?q=" + Uri.encode(query)
+private enum class Shop(val label: String, val domain: String?) {
+    ALL("Google", null), PROM("Prom.ua", "prom.ua"), ALIEXPRESS("AliExpress", "aliexpress.com"),
+    ETSY("Etsy", "etsy.com"), EBAY("eBay", "ebay.com")
+}
+
+private fun openShopSearch(context: Context, query: String, shop: Shop = Shop.ALL) {
+    // External browser search, not a merchant API or a checkout. No photo/project uploaded.
+    val scoped = if (shop.domain != null) "site:${shop.domain} $query" else query
+    val url = "https://www.google.com/search?q=" + Uri.encode(scoped)
     runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
 }
 
 private object CommercialLimits {
-    const val FREE_MAX_WIDTH = 100
-    const val FREE_MAX_COLORS = 60
     const val PRO_MAX_WIDTH = 200
     const val PRO_MAX_COLORS = 120
 }
@@ -202,6 +210,9 @@ private fun DiamondApp() {
     var drillShape by remember { mutableStateOf(DrillShape.SQUARE) }
     var imageProfile by remember { mutableStateOf(ImageProfile.AUTO) }
     var colorStyle by remember { mutableStateOf(ColorStyle.BRIGHT) }
+    var useDmc by remember { mutableStateOf(false) }
+    val materialPrefs = remember { context.getSharedPreferences("diamondcraft_materials", Context.MODE_PRIVATE) }
+    var bagSize by remember { mutableIntStateOf(materialPrefs.getInt("bag_size", 200).coerceIn(1, 10000)) }
     var status by remember { mutableStateOf(tr(context, "Выберите фотографию", "Оберіть фотографію", "Choose a photo")) }
     var savedRefresh by remember { mutableIntStateOf(0) }
     var shoppingListText by remember { mutableStateOf<String?>(null) }
@@ -224,20 +235,46 @@ private fun DiamondApp() {
     val redoStack = remember { mutableStateListOf<CraftGrid>() }
     // Do not unlock Pro in debug builds: test the same entitlement rules as release.
     val billing = remember { PlayBillingController(context.applicationContext) }
-    // Entitlement is based solely on the Google Play purchase state.
-    val isPro = ProAccess.allowed(billing.isPro)
-
-    val savedProjects = remember(savedRefresh) { listSavedProjects(context) }
-    val maxWidth = ProAccess.maxWidth(isPro)
-    val maxColors = ProAccess.maxColors(isPro)
+    val trial = remember { TrialAccess(context) }
+    var remaining by remember { mutableLongStateOf(trial.remainingMillis()) }
+    val paid = billing.isPro
+    val isPro = ProAccess.allowed(paid, remaining)
+    fun accessNow() = ProAccess.allowed(billing.isPro, trial.remainingMillis())
+    LaunchedEffect(trial) {
+        while (true) {
+            remaining = trial.remainingMillis()
+            delay(1000)
+        }
+    }
+    DisposableEffect(billing) {
+        val lifecycle = (context.findActivity() as? ComponentActivity)?.lifecycle
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                remaining = trial.remainingMillis(true)
+                billing.refresh()
+            }
+            if (event == Lifecycle.Event.ON_PAUSE) trial.remainingMillis(true)
+        }
+        lifecycle?.addObserver(observer)
+        onDispose {
+            lifecycle?.removeObserver(observer)
+            trial.remainingMillis(true)
+            billing.close()
+        }
+    }
+    val savedProjects by produceState<List<SavedProjectInfo>>(emptyList(), savedRefresh) {
+        value = withContext(Dispatchers.IO) { listSavedProjects(context) }
+    }
+    val maxWidth = ProAccess.MAX_WIDTH
+    val maxColors = if (useDmc) DiamondDmcPalette.colors.size else ProAccess.MAX_COLORS
 
     val csvLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("text/csv")
     ) { uri ->
         val p = project ?: return@rememberLauncherForActivityResult
         if (uri != null) runCatching {
-            check(isPro) { "Pro required" }
-            val estimate = materialEstimate(p, drillShape, reserve.toInt())
+            check(accessNow()) { "Pro required" }
+            val estimate = materialEstimate(p, drillShape, reserve.toInt(), bagSize)
             context.contentResolver.openOutputStream(uri)?.bufferedWriter()?.use {
                 it.write(materialsCsv(p, estimate))
             } ?: error("Output stream unavailable")
@@ -250,8 +287,8 @@ private fun DiamondApp() {
     ) { uri ->
         val p = project ?: return@rememberLauncherForActivityResult
         if (uri != null) runCatching {
-            check(isPro) { "Pro required" }
-            val estimate = materialEstimate(p, drillShape, reserve.toInt())
+            check(accessNow()) { "Pro required" }
+            val estimate = materialEstimate(p, drillShape, reserve.toInt(), bagSize)
             context.contentResolver.openOutputStream(uri)?.use { output ->
                 writePatternPdf(output, p, estimate)
             } ?: error("Output stream unavailable")
@@ -264,8 +301,8 @@ private fun DiamondApp() {
     ) { uri ->
         val p = project ?: return@rememberLauncherForActivityResult
         if (uri != null) runCatching {
-            check(isPro) { "Pro required" }
-            val estimate = materialEstimate(p, drillShape, reserve.toInt())
+            check(accessNow()) { "Pro required" }
+            val estimate = materialEstimate(p, drillShape, reserve.toInt(), bagSize)
             context.contentResolver.openOutputStream(uri)?.use { output ->
                 writeMaterialsPdf(output, p, estimate)
             } ?: error("Output stream unavailable")
@@ -278,7 +315,7 @@ private fun DiamondApp() {
     ) { uri ->
         val p = project ?: return@rememberLauncherForActivityResult
         if (uri != null) runCatching {
-            check(isPro) { "Pro required" }
+            check(accessNow()) { "Pro required" }
             context.contentResolver.openOutputStream(uri)?.use { output ->
                 writePatternPng(output, p)
             } ?: error("Output stream unavailable")
@@ -291,7 +328,7 @@ private fun DiamondApp() {
     ) { uri ->
         val p = project ?: return@rememberLauncherForActivityResult
         if (uri != null) runCatching {
-            check(isPro) { "Pro required" }
+            check(accessNow()) { "Pro required" }
             context.contentResolver.openOutputStream(uri)?.bufferedWriter()?.use {
                 it.write(ProjectCodec.encode(p.copy(updatedAt = System.currentTimeMillis())))
             } ?: error("Output stream unavailable")
@@ -303,11 +340,21 @@ private fun DiamondApp() {
         ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) runCatching {
-            check(isPro) { "Pro required" }
-            val text = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+            check(accessNow()) { "Pro required" }
+            val text = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { reader ->
+                val buffer = CharArray(4096)
+                val out = StringBuilder()
+                while (true) { val n = reader.read(buffer); if (n < 0) break; require(out.length + n <= 4_000_000); out.append(buffer, 0, n) }
+                out.toString()
+            }
                 ?: error("Input stream unavailable")
+            require(text.length <= 4_000_000) { "Project file too large" }
             ProjectCodec.decode(text).also { imported ->
                 require(imported.mode == CraftMode.DIAMOND_PAINTING) { "Это не проект DiamondCraft" }
+                require(imported.grid.width in 1..200 && imported.grid.height in 1..280)
+                require(imported.grid.palette.size in 1..120)
+                require(imported.grid.cells.all { it.colorIndex in imported.grid.palette.indices })
+                require(imported.id.matches(Regex("[A-Za-z0-9_-]{1,100}")))
             }
         }.onSuccess { imported ->
             val restored = imported.copy(updatedAt = System.currentTimeMillis())
@@ -316,7 +363,8 @@ private fun DiamondApp() {
             sourceImage = null
             showOriginal = false
             width = restored.grid.width.toFloat().coerceIn(30f, 200f)
-            colorCount = restored.grid.palette.size.toFloat().coerceIn(24f, 120f)
+            useDmc = restored.grid.palette.all { !it.id.startsWith("#") }
+            colorCount = restored.grid.palette.size.toFloat().coerceIn(24f, if (useDmc) DiamondDmcPalette.colors.size.toFloat() else 120f)
             saveProject(context, restored)
             savedRefresh++
             status = tr(context, "Проект импортирован: ${restored.name}", "Проєкт імпортовано: ${restored.name}", "Project imported: ${restored.name}")
@@ -325,7 +373,7 @@ private fun DiamondApp() {
     }
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        if (uri != null) {
+        if (uri != null && accessNow()) {
             busyTitle = tr(context, "Загружаем фотографию…", "Завантажуємо фото…", "Loading photo…")
             busy = true
             status = tr(context, "Загружаем фотографию…", "Завантажуємо фото…", "Loading photo…")
@@ -347,7 +395,7 @@ private fun DiamondApp() {
 
     fun generateFromSource() {
         val source = sourceImage ?: return
-        if (busy) return
+        if (busy || !accessNow()) return
         busyTitle = tr(context, "Создаём схему…", "Створюємо схему…", "Creating pattern…")
         busy = true
         status = tr(context, "Создаём схему…", "Створюємо схему…", "Creating pattern…")
@@ -363,7 +411,7 @@ private fun DiamondApp() {
                         requestedColors = colorCount.toInt().coerceAtMost(maxColors),
                         profile = imageProfile,
                         colorStyle = colorStyle
-                    )
+                    ).let { if (useDmc) DiamondDmcPalette.map(it) else it }
                 }
             }.onSuccess { grid ->
                 undoStack.clear(); redoStack.clear()
@@ -383,6 +431,44 @@ private fun DiamondApp() {
         }
     }
 
+
+    LaunchedEffect(isPro) {
+        if (!isPro) {
+            project?.let { p -> withContext(Dispatchers.IO) { runCatching { saveProject(context, p) } } }
+            shoppingListText = null
+            showNewProjectConfirm = false
+            deleteCandidate = null
+            renameCandidate = null
+            showSaveAsDialog = false
+            showProDialog = false
+            showAboutDialog = false
+            showLanguageDialog = false
+        }
+    }
+
+    if (!isPro) {
+        Scaffold(topBar = {
+            TopAppBar(title = { Text("DiamondCraft PRO") })
+        }) { pad ->
+            Column(Modifier.padding(pad).fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(tr(context, "Пробный период завершён", "Пробний період завершено", "Trial ended"),
+                    style = MaterialTheme.typography.headlineSmall)
+                Text(tr(context,
+                    "72 часа бесплатного доступа закончились. Купите PRO один раз, чтобы разблокировать все функции навсегда. Сохранённые проекты не удаляются.",
+                    "72 години безкоштовного доступу завершилися. Купіть PRO один раз, щоб розблокувати всі функції назавжди. Збережені проєкти не видаляються.",
+                    "Your 72-hour trial has ended. Purchase PRO once to unlock all features permanently. Saved projects are not deleted."))
+                Button(onClick = { context.findActivity()?.let { billing.launchPurchase(it) } },
+                    modifier = Modifier.fillMaxWidth()) { Text(tr(context, "Купить PRO", "Купити PRO", "Buy PRO")) }
+                OutlinedButton(onClick = { billing.refresh() }, modifier = Modifier.fillMaxWidth()) {
+                    Text(tr(context, "Восстановить покупку", "Відновити покупку", "Restore purchase"))
+                }
+                Text(billing.status, style = MaterialTheme.typography.bodySmall)
+                Text(tr(context, "Разовая покупка через Google Play, без подписки.", "Разова купівля через Google Play, без підписки.", "One-time Google Play purchase, no subscription."))
+            }
+        }
+        return
+    }
 
     shoppingListText?.let { text ->
         AlertDialog(
@@ -434,7 +520,7 @@ private fun DiamondApp() {
         AlertDialog(
             onDismissRequest = { deleteCandidate = null },
             title = { Text(tr(context, "Удалить сохранённый проект?", "Видалити збережений проєкт?", "Delete saved project?")) },
-            text = { Text("${saved.project.name} • ${saved.project.grid.width}×${saved.project.grid.height}", maxLines = 2) },
+            text = { Text("${saved.summary.name} • ${saved.summary.width}×${saved.summary.height}", maxLines = 2) },
             confirmButton = {
                 TextButton(onClick = {
                     if (saved.file.delete()) {
@@ -458,10 +544,8 @@ private fun DiamondApp() {
             title = { Text("DiamondCraft Pro") },
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(tr(context, "Бесплатная версия", "Безкоштовна версія", "Free version"), fontWeight = FontWeight.Bold)
-                    Text(tr(context, "• схемы до ${CommercialLimits.FREE_MAX_WIDTH} страз по ширине", "• схеми до ${CommercialLimits.FREE_MAX_WIDTH} стразів завширшки", "• patterns up to ${CommercialLimits.FREE_MAX_WIDTH} drills wide"))
-                    Text(tr(context, "• до ${CommercialLimits.FREE_MAX_COLORS} цветов", "• до ${CommercialLimits.FREE_MAX_COLORS} кольорів", "• up to ${CommercialLimits.FREE_MAX_COLORS} colors"))
-                    Text(tr(context, "• сохранение проектов и прогресса", "• збереження проєктів і прогресу", "• project saving and progress tracking"))
+                    Text(tr(context, "72 часа бесплатно • затем бессрочная покупка PRO", "72 години безкоштовно • потім безстрокова купівля PRO", "72 hours free • then lifetime PRO purchase"), fontWeight = FontWeight.Bold)
+                    Text(tr(context, "Все функции доступны в пробный период. Автоматического списания нет.", "Усі функції доступні у пробний період. Автоматичного списання немає.", "All features are available during the trial. No automatic charge."))
                     HorizontalDivider()
                     Text("DiamondCraft Pro", fontWeight = FontWeight.Bold)
                     Text(tr(context, "• схемы до ${CommercialLimits.PRO_MAX_WIDTH} страз", "• схеми до ${CommercialLimits.PRO_MAX_WIDTH} стразів", "• patterns up to ${CommercialLimits.PRO_MAX_WIDTH} drills"))
@@ -476,7 +560,7 @@ private fun DiamondApp() {
                 }
             },
             confirmButton = {
-                if (isPro) {
+                if (paid) {
                     TextButton(onClick = { showProDialog = false }) { Text(tr(context, "Понятно", "Зрозуміло", "OK")) }
                 } else {
                     TextButton(onClick = {
@@ -600,11 +684,19 @@ private fun DiamondApp() {
                 TextButton(onClick = {
                     val name = renameText.trim()
                     if (name.isNotEmpty()) {
-                        val renamed = saved.project.copy(name = name, updatedAt = System.currentTimeMillis())
-                        saveProject(context, renamed)
-                        if (project?.id == renamed.id) project = renamed
-                        savedRefresh++
-                        status = tr(context, "Проект переименован: $name", "Проєкт перейменовано: $name", "Project renamed: $name")
+                        if (accessNow()) scope.launch {
+                            runCatching {
+                                withContext(Dispatchers.IO) {
+                                    val renamed = loadSavedProject(saved).copy(name = name, updatedAt = System.currentTimeMillis())
+                                    saveProject(context, renamed)
+                                    renamed
+                                }
+                            }.onSuccess { renamed ->
+                                if (project?.id == renamed.id) project = renamed
+                                savedRefresh++
+                                status = tr(context, "Проект переименован: $name", "Проєкт перейменовано: $name", "Project renamed: $name")
+                            }.onFailure { status = tr(context, "Не удалось переименовать проект", "Не вдалося перейменувати проєкт", "Could not rename project") }
+                        }
                     }
                     renameCandidate = null
                 }) { Text(tr(context, "Переименовать", "Перейменувати", "Rename")) }
@@ -621,20 +713,30 @@ private fun DiamondApp() {
             TopAppBar(
                 title = { Text("DiamondCraft", color = MaterialTheme.colorScheme.primary, maxLines = 1, fontSize = 17.sp) },
                 actions = {
-                    TextButton(onClick = { showProDialog = true }) { Text(if (isPro) "PRO ✓" else "PRO", maxLines = 1) }
+                    TextButton(onClick = { showProDialog = true }) { Text(if (paid) "PRO ✓" else "PRO", maxLines = 1) }
                     IconButton(onClick = { showLanguageDialog = true }) { Text("🌐") }
                     IconButton(onClick = { showAboutDialog = true }) { Text("ⓘ") }
                 }
             )
         }
     ) { pad ->
-        Box(Modifier.padding(pad).fillMaxSize()) {
+        Column(Modifier.padding(pad).fillMaxSize()) {
+            if (!paid) {
+                val minutes = (remaining + 59_999L) / 60_000L
+                Text(tr(context, "Пробный доступ: ${minutes / 60} ч ${minutes % 60} мин • затем PRO",
+                    "Пробний доступ: ${minutes / 60} год ${minutes % 60} хв • потім PRO",
+                    "Trial: ${minutes / 60} h ${minutes % 60} min • then PRO"),
+                    Modifier.padding(horizontal = 10.dp, vertical = 4.dp), style = MaterialTheme.typography.bodySmall)
+            }
+            Box(Modifier.weight(1f).fillMaxWidth()) {
             if (showSetup || project == null) {
                 DiamondSetupScreen(
                     modifier = Modifier.fillMaxSize(),
                     compactUi = compactUi,
                     screenPadding = screenPadding,
-                    isPro = isPro,
+                    isPro = paid,
+                    useDmc = useDmc,
+                    onDmc = { useDmc = it; colorCount = colorCount.coerceAtMost(if (it) DiamondDmcPalette.colors.size.toFloat() else 120f) },
                     maxWidth = maxWidth,
                     maxColors = maxColors,
                     width = width,
@@ -652,19 +754,30 @@ private fun DiamondApp() {
                     onPick = { picker.launch("image/*") },
                     onGenerate = { generateFromSource() },
                     onImport = {
-                        if (isPro) projectImportLauncher.launch(arrayOf("*/*")) else showProDialog = true
+                        if (accessNow()) projectImportLauncher.launch(arrayOf("*/*")) else showProDialog = true
                     },
                     onOpenSaved = { saved ->
-                        project = saved.project
-                        undoStack.clear(); redoStack.clear()
-                        sourceImage = null
-                        showOriginal = false
-                        showSetup = false
-                        width = saved.project.grid.width.toFloat().coerceIn(30f, maxWidth.toFloat())
-                        colorCount = saved.project.grid.palette.size.toFloat().coerceIn(24f, maxColors.toFloat())
-                        status = tr(context, "Проект восстановлен: ${saved.project.name}", "Проєкт відновлено: ${saved.project.name}", "Project restored: ${saved.project.name}")
+                        if (accessNow() && !busy) scope.launch {
+                            busy = true
+                            try {
+                                val loaded = withContext(Dispatchers.IO) { loadSavedProject(saved) }
+                                if (accessNow()) {
+                                    project = loaded
+                                    undoStack.clear(); redoStack.clear()
+                                    sourceImage = null
+                                    showOriginal = false
+                                    showSetup = false
+                                    width = loaded.grid.width.toFloat().coerceIn(30f, maxWidth.toFloat())
+                                    useDmc = loaded.grid.palette.all { !it.id.startsWith("#") }
+                                    colorCount = loaded.grid.palette.size.toFloat().coerceIn(24f, if (useDmc) DiamondDmcPalette.colors.size.toFloat() else 120f)
+                                    status = tr(context, "Проект восстановлен: ${loaded.name}", "Проєкт відновлено: ${loaded.name}", "Project restored: ${loaded.name}")
+                                }
+                            } catch (e: Exception) {
+                                status = tr(context, "Не удалось открыть проект", "Не вдалося відкрити проєкт", "Could not open project")
+                            } finally { busy = false }
+                        }
                     },
-                    onRename = { saved -> renameCandidate = saved; renameText = saved.project.name },
+                    onRename = { saved -> renameCandidate = saved; renameText = saved.summary.name },
                     onDelete = { saved -> deleteCandidate = saved }
                 )
             } else {
@@ -676,6 +789,8 @@ private fun DiamondApp() {
                     showOriginal = showOriginal,
                     drillShape = drillShape,
                     reserve = reserve,
+                    bagSize = bagSize,
+                    onBagSize = { bagSize = it; materialPrefs.edit().putInt("bag_size", it).apply() },
                     isPro = isPro,
                     status = status,
                     canUndo = undoStack.isNotEmpty(),
@@ -683,7 +798,7 @@ private fun DiamondApp() {
                     onShowOriginal = { showOriginal = it },
                     onToggle = { x, y ->
                         undoStack.add(p.grid)
-                        if (undoStack.size > 50) undoStack.removeAt(0)
+                        if (undoStack.size > if (p.grid.cells.size > 30_000) 16 else 50) undoStack.removeAt(0)
                         redoStack.clear()
                         project = p.copy(grid = ProgressEngine.toggle(p.grid, x, y), updatedAt = System.currentTimeMillis())
                     },
@@ -703,7 +818,7 @@ private fun DiamondApp() {
                     },
                     onClearProgress = {
                         undoStack.add(p.grid)
-                        if (undoStack.size > 50) undoStack.removeAt(0)
+                        if (undoStack.size > if (p.grid.cells.size > 30_000) 16 else 50) undoStack.removeAt(0)
                         redoStack.clear()
                         project = p.copy(grid = ProgressEngine.clear(p.grid), updatedAt = System.currentTimeMillis())
                     },
@@ -726,21 +841,21 @@ private fun DiamondApp() {
                     onDrillShape = { drillShape = it },
                     onReserve = { reserve = it },
                     onExportProject = {
-                        if (isPro) projectExportLauncher.launch("DiamondCraft_${p.grid.width}x${p.grid.height}.diamondcraft") else showProDialog = true
+                        if (accessNow()) projectExportLauncher.launch("DiamondCraft_${p.grid.width}x${p.grid.height}.diamondcraft") else showProDialog = true
                     },
                     onPng = {
-                        if (isPro) pngLauncher.launch("DiamondCraft_${p.grid.width}x${p.grid.height}_pattern.png") else showProDialog = true
+                        if (accessNow()) pngLauncher.launch("DiamondCraft_${p.grid.width}x${p.grid.height}_pattern.png") else showProDialog = true
                     },
                     onPdf = {
-                        if (isPro) pdfLauncher.launch("DiamondCraft_${p.grid.width}x${p.grid.height}_pattern.pdf") else showProDialog = true
+                        if (accessNow()) pdfLauncher.launch("DiamondCraft_${p.grid.width}x${p.grid.height}_pattern.pdf") else showProDialog = true
                     },
                     onMaterialsPdf = {
-                        if (isPro) materialsPdfLauncher.launch("DiamondCraft_${p.grid.width}x${p.grid.height}_materials.pdf") else showProDialog = true
+                        if (accessNow()) materialsPdfLauncher.launch("DiamondCraft_${p.grid.width}x${p.grid.height}_materials.pdf") else showProDialog = true
                     },
                     onCsv = {
-                        if (isPro) csvLauncher.launch("DiamondCraft_${p.grid.width}x${p.grid.height}_materials.csv") else showProDialog = true
+                        if (accessNow()) csvLauncher.launch("DiamondCraft_${p.grid.width}x${p.grid.height}_materials.csv") else showProDialog = true
                     },
-                    onShoppingList = { shoppingListText = buildShoppingList(context, p, materialEstimate(p, drillShape, reserve.toInt())) }
+                    onShoppingList = { shoppingListText = buildShoppingList(context, p, materialEstimate(p, drillShape, reserve.toInt(), bagSize)) }
                 )
             }
 
@@ -762,6 +877,7 @@ private fun DiamondApp() {
                 }
             }
         }
+        }
     }
 }
 
@@ -771,6 +887,8 @@ private fun DiamondSetupScreen(
     compactUi: Boolean,
     screenPadding: androidx.compose.ui.unit.Dp,
     isPro: Boolean,
+    useDmc: Boolean,
+    onDmc: (Boolean) -> Unit,
     maxWidth: Int,
     maxColors: Int,
     width: Float,
@@ -801,7 +919,7 @@ private fun DiamondSetupScreen(
             ) {
                 Text(tr(context, "💎 Фото → схема алмазной мозаики", "💎 Фото → схема алмазної мозаїки", "💎 Photo → diamond painting pattern"), style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
                 Text(
-                    if (isPro) "DiamondCraft Pro" else tr(context, "Бесплатно • до ${CommercialLimits.FREE_MAX_WIDTH} страз / ${CommercialLimits.FREE_MAX_COLORS} цветов", "Безкоштовно • до ${CommercialLimits.FREE_MAX_WIDTH} стразів / ${CommercialLimits.FREE_MAX_COLORS} кольорів", "Free • up to ${CommercialLimits.FREE_MAX_WIDTH} drills / ${CommercialLimits.FREE_MAX_COLORS} colors"),
+                    if (isPro) "DiamondCraft Pro" else tr(context, "Все функции доступны 72 часа с первого запуска", "Усі функції доступні 72 години з першого запуску", "All features available for 72 hours from first launch"),
                     style = MaterialTheme.typography.bodySmall
                 )
 
@@ -812,6 +930,21 @@ private fun DiamondSetupScreen(
 
                 Text(tr(context, "Ширина схемы: ${width.toInt()} страз", "Ширина схеми: ${width.toInt()} стразів", "Pattern width: ${width.toInt()} drills"))
                 Slider(width, onWidth, valueRange = 30f..maxWidth.toFloat(), steps = 16, enabled = !busy)
+                Text(tr(context, "Палитра материалов", "Палітра матеріалів", "Material palette"))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FilterChip(selected = !useDmc, onClick = { onDmc(false) }, enabled = !busy,
+                        label = { Text("RGB") })
+                    FilterChip(selected = useDmc, onClick = { onDmc(true) }, enabled = !busy,
+                        label = { Text("DMC (~${DiamondDmcPalette.colors.size})") })
+                }
+                Text(if (useDmc) tr(context,
+                    "Приближённые цвета DMC с кодами для поиска страз. Сверяйте оттенок с картой продавца.",
+                    "Наближені кольори DMC з кодами для пошуку стразів. Звіряйте відтінок з картою продавця.",
+                    "Approximate DMC colors with supply codes. Check the seller’s physical chart.") else tr(context,
+                    "RGB сохраняет свободные оттенки фото; HEX-коды не являются артикулами страз.",
+                    "RGB зберігає вільні відтінки фото; HEX-коди не є артикулами стразів.",
+                    "RGB keeps custom photo shades; HEX values are not drill product codes."),
+                    style = MaterialTheme.typography.bodySmall)
                 Text(tr(context, "Детализация цвета: ${colorCount.toInt()} цветов", "Деталізація кольору: ${colorCount.toInt()} кольорів", "Color detail: ${colorCount.toInt()} colors"))
                 Slider(colorCount, onColorCount, valueRange = 24f..maxColors.toFloat(), steps = 7, enabled = !busy)
                 Text(tr(context, "Подсказка: для портретов обычно достаточно 100–140 страз по ширине, для пейзажей — 120–180.", "Підказка: для портретів зазвичай достатньо 100–140 стразів завширшки, для пейзажів — 120–180.", "Tip: portraits usually work well at 100–140 drills wide; landscapes at 120–180."), style = MaterialTheme.typography.bodySmall)
@@ -841,10 +974,10 @@ private fun DiamondSetupScreen(
                 if (savedProjects.isNotEmpty()) {
                     HorizontalDivider()
                     Text(tr(context, "Сохранённые проекты", "Збережені проєкти", "Saved projects"), style = MaterialTheme.typography.titleMedium)
-                    savedProjects.take(5).forEach { saved ->
+                    savedProjects.forEach { saved ->
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             OutlinedButton(onClick = { onOpenSaved(saved) }, modifier = Modifier.weight(1f)) {
-                                Text("${saved.project.name} • ${saved.project.grid.width}×${saved.project.grid.height}", maxLines = if (compactUi) 2 else 1)
+                                Text("${saved.summary.name} • ${saved.summary.width}×${saved.summary.height}", maxLines = if (compactUi) 2 else 1)
                             }
                             TextButton(onClick = { onRename(saved) }) { Text(tr(context, "Имя", "Назва", "Name"), maxLines = 1) }
                             TextButton(onClick = { onDelete(saved) }) { Text(tr(context, "Удалить", "Видалити", "Delete"), maxLines = 1) }
@@ -873,6 +1006,8 @@ private fun DiamondWorkScreen(
     showOriginal: Boolean,
     drillShape: DrillShape,
     reserve: Float,
+    bagSize: Int,
+    onBagSize: (Int) -> Unit,
     isPro: Boolean,
     status: String,
     canUndo: Boolean,
@@ -898,8 +1033,9 @@ private fun DiamondWorkScreen(
     val compact = LocalConfiguration.current.screenWidthDp <= 400
     val pagePadding = if (compact) 8.dp else 12.dp
     val stats = remember(project.grid) { DiamondEngine.stats(project.grid) }
-    val estimate = remember(project.grid, drillShape, reserve.toInt()) { materialEstimate(project, drillShape, reserve.toInt()) }
+    val estimate = remember(project.grid, drillShape, reserve.toInt(), bagSize) { materialEstimate(project, drillShape, reserve.toInt(), bagSize) }
     var showMaterials by remember(project.id) { mutableStateOf(false) }
+    var shop by remember { mutableStateOf(Shop.ALL) }
     var zoomCommand by remember(project.id) { mutableFloatStateOf(1f) }
     var resetKey by remember(project.id) { mutableIntStateOf(0) }
 
@@ -925,6 +1061,21 @@ private fun DiamondWorkScreen(
                     }
                     Text(tr(context, "Запас страз: ${reserve.toInt()}%", "Запас стразів: ${reserve.toInt()}%", "Drill reserve: ${reserve.toInt()}%"))
                     Slider(reserve, onReserve, valueRange = 5f..20f, steps = 2)
+                    Text(tr(context, "Страз в упаковке: $bagSize", "Стразів в упаковці: $bagSize", "Drills per bag: $bagSize"))
+                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        listOf(100, 200, 500, 1000).forEach { count ->
+                            FilterChip(selected = bagSize == count, onClick = { onBagSize(count) }, label = { Text("$count") })
+                        }
+                    }
+                    Text(tr(context, "Где искать материалы", "Де шукати матеріали", "Where to search for supplies"))
+                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Shop.entries.forEach { option -> FilterChip(selected = shop == option,
+                            onClick = { shop = option }, label = { Text(option.label) }) }
+                    }
+                    Text(tr(context, "Открывается внешний поиск по выбранной площадке. Цены и наличие проверяйте у продавца.",
+                        "Відкривається зовнішній пошук за вибраним майданчиком. Ціни й наявність перевіряйте у продавця.",
+                        "Opens external search restricted to the selected site. Check prices and availability with the seller."),
+                        style = MaterialTheme.typography.bodySmall)
                     Text(tr(context, "Картина: ${cm(estimate.pictureWidthCm)} × ${cm(estimate.pictureHeightCm)} см", "Картина: ${cm(estimate.pictureWidthCm)} × ${cm(estimate.pictureHeightCm)} см", "Picture: ${cm(estimate.pictureWidthCm)} × ${cm(estimate.pictureHeightCm)} cm"))
                     Text(tr(context, "Основа: ${cm(estimate.canvasWidthCm)} × ${cm(estimate.canvasHeightCm)} см", "Основа: ${cm(estimate.canvasWidthCm)} × ${cm(estimate.canvasHeightCm)} см", "Canvas: ${cm(estimate.canvasWidthCm)} × ${cm(estimate.canvasHeightCm)} cm"))
                     Text(tr(context,
@@ -935,8 +1086,10 @@ private fun DiamondWorkScreen(
                         openShopSearch(context, tr(context,
                             "клеевая основа для алмазной мозаики ${cm(estimate.canvasWidthCm)}x${cm(estimate.canvasHeightCm)} см",
                             "клейова основа для алмазної мозаїки ${cm(estimate.canvasWidthCm)}x${cm(estimate.canvasHeightCm)} см",
-                            "adhesive canvas diamond painting ${cm(estimate.canvasWidthCm)}x${cm(estimate.canvasHeightCm)} cm"))
+                            "adhesive canvas diamond painting ${cm(estimate.canvasWidthCm)}x${cm(estimate.canvasHeightCm)} cm"), shop)
                     }, modifier = Modifier.fillMaxWidth()) { Text(tr(context, "Найти основу в магазинах", "Знайти основу в магазинах", "Find canvas in stores")) }
+                    OutlinedButton(onClick = { openShopSearch(context, "diamond painting tool kit tray pen wax", shop) },
+                        modifier = Modifier.fillMaxWidth()) { Text(tr(context, "Найти набор инструментов", "Знайти набір інструментів", "Find tool kit")) }
                     Text(tr(context, "Палитра", "Палітра", "Palette"), style = MaterialTheme.typography.titleSmall)
                     estimate.colors.forEachIndexed { i, item ->
                         Row(Modifier.fillMaxWidth().padding(vertical = 1.dp)) {
@@ -948,10 +1101,8 @@ private fun DiamondWorkScreen(
                                     "${i + 1}. ${item.color.id} — ${item.exactCount}; купити ${item.requiredCount} (${item.bags} пак.)",
                                     "${i + 1}. ${item.color.id} — ${item.exactCount}; buy ${item.requiredCount} (${item.bags} bags)"), style = MaterialTheme.typography.bodySmall)
                                 TextButton(onClick = {
-                                    openShopSearch(context, tr(context,
-                                        "стразы для алмазной мозаики ${drillShapeName(context, drillShape).lowercase()} цвет ${item.color.id} ${item.requiredCount} шт",
-                                        "стрази для алмазної мозаїки ${drillShapeName(context, drillShape).lowercase()} колір ${item.color.id} ${item.requiredCount} шт",
-                                        "diamond painting ${drillShapeName(context, drillShape).lowercase()} drills color ${item.color.id} ${item.requiredCount} pcs"))
+                                    val code = if (item.color.id.startsWith("#")) "RGB ${item.color.id}" else "DMC ${item.color.id}"
+                                    openShopSearch(context, "diamond painting ${if (drillShape == DrillShape.SQUARE) "square" else "round"} drills $code", shop)
                                 }) { Text(tr(context, "Найти в магазинах", "Знайти в магазинах", "Find in stores")) }
                             }
                         }
@@ -1032,13 +1183,13 @@ private fun DiamondWorkScreen(
     }
 }
 
-private fun materialEstimate(project: CraftProject, shape: DrillShape, reserve: Int) =
+private fun materialEstimate(project: CraftProject, shape: DrillShape, reserve: Int, bagSize: Int) =
     DiamondMaterialEngine.estimate(
         project.grid,
         DiamondMaterialOptions(
             drillShape = shape,
             reservePercent = reserve,
-            drillsPerBag = 200,
+            drillsPerBag = bagSize,
             canvasMarginCm = 3.0
         )
     )
@@ -1052,9 +1203,25 @@ private fun listSavedProjects(context: Context): List<SavedProjectInfo> {
     val dir = File(context.filesDir, "projects")
     if (!dir.exists()) return emptyList()
     return dir.listFiles { f -> f.extension == "dcproj" }
-        ?.mapNotNull { file -> runCatching { SavedProjectInfo(file, ProjectCodec.decode(file.readText())) }.getOrNull() }
-        ?.sortedByDescending { it.project.updatedAt }
+        ?.mapNotNull { file -> runCatching {
+            require(file.length() <= 4_000_000L)
+            val header = file.bufferedReader().use { it.lineSequence().take(6).toList() }
+            val summary = ProjectCodec.summary(header)
+            require(summary.mode == CraftMode.DIAMOND_PAINTING)
+            SavedProjectInfo(file, summary)
+        }.getOrNull() }
+        ?.sortedByDescending { it.summary.updatedAt }
         .orEmpty()
+}
+
+private fun loadSavedProject(info: SavedProjectInfo): CraftProject {
+    require(info.file.length() <= 4_000_000L)
+    return ProjectCodec.decode(info.file.readText()).also { p ->
+        require(p.mode == CraftMode.DIAMOND_PAINTING)
+        require(p.grid.width in 1..200 && p.grid.height in 1..280)
+        require(p.grid.palette.size in 1..120 && p.grid.cells.all { it.colorIndex in p.grid.palette.indices })
+        require(p.id.matches(Regex("[A-Za-z0-9_-]{1,100}")))
+    }
 }
 
 private fun buildShoppingList(context: Context, project: CraftProject, estimate: DiamondMaterialEstimate): String = buildString {
@@ -1064,8 +1231,9 @@ private fun buildShoppingList(context: Context, project: CraftProject, estimate:
     appendLine(tr(context, "Клеевая основа: ${cm(estimate.canvasWidthCm)} × ${cm(estimate.canvasHeightCm)} см", "Клейова основа: ${cm(estimate.canvasWidthCm)} × ${cm(estimate.canvasHeightCm)} см", "Adhesive canvas: ${cm(estimate.canvasWidthCm)} × ${cm(estimate.canvasHeightCm)} cm"))
     appendLine(tr(context, "Стразы: ${drillShapeName(context, estimate.drillShape).lowercase()}", "Стрази: ${drillShapeName(context, estimate.drillShape).lowercase()}", "Drills: ${drillShapeName(context, estimate.drillShape).lowercase()}"))
     appendLine(tr(context, "Запас: ${estimate.reservePercent}%", "Запас: ${estimate.reservePercent}%", "Reserve: ${estimate.reservePercent}%"))
-    appendLine(tr(context, "Всего купить: ${estimate.totalRequiredDrills} шт. (~${estimate.totalBags} пак. по 200 шт.)", "Усього купити: ${estimate.totalRequiredDrills} шт. (~${estimate.totalBags} пак. по 200 шт.)", "Total to buy: ${estimate.totalRequiredDrills} pcs (~${estimate.totalBags} bags of 200)"))
+    appendLine(tr(context, "Всего купить: ${estimate.totalRequiredDrills} шт. (~${estimate.totalBags} пак. по ${estimate.drillsPerBag} шт.)", "Усього купити: ${estimate.totalRequiredDrills} шт. (~${estimate.totalBags} пак. по ${estimate.drillsPerBag} шт.)", "Total to buy: ${estimate.totalRequiredDrills} pcs (~${estimate.totalBags} bags of ${estimate.drillsPerBag})"))
     appendLine()
+    appendLine(tr(context, "Сверяйте DMC с картой продавца; HEX — не код товара.", "Звіряйте DMC з картою продавця; HEX — не код товару.", "Check DMC against the seller chart; HEX is not a product code."))
     appendLine(tr(context, "По цветам:", "За кольорами:", "By color:"))
     estimate.colors.forEachIndexed { index, item ->
         appendLine(tr(context, "${index + 1}. ${item.color.id}: ${item.requiredCount} шт. (${item.bags} пак.)", "${index + 1}. ${item.color.id}: ${item.requiredCount} шт. (${item.bags} пак.)", "${index + 1}. ${item.color.id}: ${item.requiredCount} pcs (${item.bags} bags)"))
@@ -1081,6 +1249,7 @@ private fun materialsCsv(project: CraftProject, estimate: DiamondMaterialEstimat
     appendLine("Picture cm;${cm(estimate.pictureWidthCm)}x${cm(estimate.pictureHeightCm)}")
     appendLine("Canvas cm;${cm(estimate.canvasWidthCm)}x${cm(estimate.canvasHeightCm)}")
     appendLine("Reserve;${estimate.reservePercent}%")
+    appendLine("Drills per bag;${estimate.drillsPerBag}")
     appendLine("Color ID;Exact;Required;Bags")
     estimate.colors.forEach { appendLine("${it.color.id};${it.exactCount};${it.requiredCount};${it.bags}") }
 }
@@ -1113,7 +1282,7 @@ private fun writeMaterialsPdf(output: java.io.OutputStream, project: CraftProjec
     line("Picture: ${cm(estimate.pictureWidthCm)} x ${cm(estimate.pictureHeightCm)} cm")
     line("Canvas: ${cm(estimate.canvasWidthCm)} x ${cm(estimate.canvasHeightCm)} cm")
     line("Drills: ${estimate.totalRequiredDrills} incl. ${estimate.reservePercent}% reserve")
-    line("Bags ~200 pcs: ${estimate.totalBags}")
+    line("Bags (${estimate.drillsPerBag} pcs): ${estimate.totalBags}")
     y += 8f
     line("Materials", true)
     estimate.colors.forEachIndexed { index, item ->
@@ -1322,7 +1491,7 @@ private fun loadCraftImage(context: Context, uri: Uri): CraftImage {
     require(bounds.outWidth > 0 && bounds.outHeight > 0) { "Некорректное изображение" }
 
     var sample = 1
-    val maxSide = 2200
+    val maxSide = 1600
     while (bounds.outWidth / sample > maxSide || bounds.outHeight / sample > maxSide) sample *= 2
 
     val options = BitmapFactory.Options().apply {

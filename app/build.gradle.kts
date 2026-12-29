@@ -12,8 +12,8 @@ android {
         applicationId = "com.craftengine.diamondcraft"
         minSdk = 26
         targetSdk = 36
-        versionCode = 206
-        versionName = "1.0.8"
+        versionCode = 207
+        versionName = "1.1.0"
     }
 
     signingConfigs {
@@ -72,4 +72,5 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
     implementation("com.android.billingclient:billing-ktx:9.1.0")
     debugImplementation("androidx.compose.ui:ui-tooling:1.7.8")
+    testImplementation("junit:junit:4.13.2")
 }
