@@ -193,6 +193,19 @@ private fun openShopSearch(context: Context, query: String, shop: Shop = Shop.AL
     runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
 }
 
+private const val PRIVACY_POLICY_URL = "https://gennadijrybanec-hash.github.io/DiamondCraft/privacy-policy.html"
+
+private fun openPrivacyPolicy(context: Context) {
+    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(PRIVACY_POLICY_URL)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+}
+
+@Composable
+private fun PrivacyPolicyButton(context: Context) {
+    TextButton(onClick = { openPrivacyPolicy(context) }, modifier = Modifier.fillMaxWidth()) {
+        Text(tr(context, "Политика конфиденциальности", "Політика конфіденційності", "Privacy policy"))
+    }
+}
+
 private object CommercialLimits {
     const val PRO_MAX_WIDTH = 200
     const val PRO_MAX_COLORS = 120
@@ -465,6 +478,7 @@ private fun DiamondApp() {
                 }
                 Text(billing.status, style = MaterialTheme.typography.bodySmall)
                 Text(tr(context, "Разовая покупка через Google Play, без подписки.", "Разова купівля через Google Play, без підписки.", "One-time Google Play purchase, no subscription."))
+                PrivacyPolicyButton(context)
             }
         }
         return
@@ -584,7 +598,8 @@ private fun DiamondApp() {
             onDismissRequest = { showAboutDialog = false },
             title = { Text("💎  DiamondCraft") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(Modifier.heightIn(max = 480.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    PrivacyPolicyButton(context)
                     Text(tr(context, "Версия ${BuildConfig.VERSION_NAME}", "Версія ${BuildConfig.VERSION_NAME}", "Version ${BuildConfig.VERSION_NAME}"), style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
                     Text(tr(context, "Создавайте схемы алмазной мозаики из фотографий и ведите проект от изображения до списка материалов.", "Створюйте схеми алмазної мозаїки з фотографій і ведіть проєкт від зображення до списку матеріалів.", "Create diamond-painting patterns from photos and manage the project from image to material list."))
                     HorizontalDivider()

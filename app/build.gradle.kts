@@ -12,8 +12,8 @@ android {
         applicationId = "com.craftengine.diamondcraft"
         minSdk = 26
         targetSdk = 36
-        versionCode = 207
-        versionName = "1.1.0"
+        versionCode = 208
+        versionName = "1.1.1"
     }
 
     signingConfigs {
